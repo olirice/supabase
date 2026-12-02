@@ -12,15 +12,17 @@ tags:
 toc_depth: 2
 ---
 
-No amount of application code can make up for an extra network hop. The fastest way to serve a request is to hand the database the whole thing: who's asking, what they can see, and everything they want, all at once. Then it plans one query and runs it right next to the data.
+No amount of application code can make up for an extra network hop. The fastest way to serve a request is to hand the database all the context about who's asking and everything they want to see, then let it plan and execute the query right next to the data.
 
-Colocating compute with data: that's the shape every application that makes it to scale is pushed into once the bottlenecks arrive. Supabase makes it ergonomic to start there. Out of the box, it's shockingly efficient.
+This pattern is known as colocating compute with data. It's the shape every scaling application is eventually pushed toward as performance and throughput bottlenecks arrive. Supabase makes this pattern ergonomic from day one, so applications are shockingly performant out of the box.
 
-That shape is also wildly flexible. Any client can filter, sort and embed whatever it likes, which is exactly what you want when you're getting something off the ground. For 99% of applications, you'll run out of users before you run out of headroom.
+By default, Supabase spends that excess performance to give you massive flexibility through the REST API. Any client can filter, sort and embed whatever it likes. That's exactly what you want when you're getting something off the ground. For 99% of applications, you'll run out of users before you run out of headroom.
 
-But what about when you need pathological performance? Give up some flexibility, accept a little ceremony, and you get the fastest application a relational database can serve. Let's prove it.
+For the last 1% of applications that need pathological levels of performance, you can trade some of that flexibility to build the provably fastest application a relational database can serve. This post shows you how.
 
-Everything here is packaged as an agent skill, `proof-carrying-reads`. Point your agent at it, and it builds these patterns and the tests that prove them. This post is the why: what the skill does and what you get for it, without every gritty detail of how it checks its work.
+Everything here is packaged as an agent skill called `high-performance-patterns`. Point your agent at it and it builds these patterns, along with the tests that prove them. This post covers why they work and what you get from them, without every gritty detail of how the skill checks its work.
+
+## The app
 
 Our mission-critical application is a todo app. Our power user has a single list with 50,000 todos. With that much to do, they can't afford to spend time waiting on a wobbly p99.9 latency.
 
@@ -116,30 +118,92 @@ We'll measure one thing: buffers. A buffer is an 8 KB page of data, and every qu
 
 First, the problem. The standard setup answers whatever a client asks. Here are five supabase-js requests against our well-indexed `public.todos`, sent as our power user:
 
-```ts
-const todos = () => supabase.from('todos').select('*')
+<div className="not-prose my-6 overflow-x-auto rounded-lg border border-default">
+<table className="w-full border-collapse text-sm">
+<thead className="bg-surface-75 text-foreground-light"><tr>
+<th className="px-4 py-2 font-normal text-left">Request</th>
+<th className="px-4 py-2 font-normal text-right whitespace-nowrap">ms</th>
+<th className="px-4 py-2 font-normal text-right whitespace-nowrap">Buffers</th>
+<th className="px-4 py-2 font-normal text-right whitespace-nowrap">Rows scanned</th>
+</tr></thead>
+<tbody>
+<tr className="border-t border-default align-top">
+<td className="border-l-2 border-brand-default px-4 py-3"><div className="font-mono text-xs leading-5 whitespace-pre text-foreground">
+<span className="block text-foreground-lighter">{"// 1. newest 25 in a list: "}<span className="text-brand-600 font-medium">{"planned"}</span></span>
+<span className="block">{"supabase"}</span>
+<span className="block">{"  .from("}<span className="text-brand-600">{"'todos'"}</span>{")"}</span>
+<span className="block">{"  .select("}<span className="text-brand-600">{"'*'"}</span>{")"}</span>
+<span className="block">{"  .eq("}<span className="text-brand-600">{"'list_id'"}</span>{", "}<span className="text-warning">{"1"}</span>{")"}</span>
+<span className="block">{"  .order("}<span className="text-brand-600">{"'created_at'"}</span>{", {"}</span>
+<span className="block">{"    ascending: "}<span className="text-warning">{"false"}</span>{","}</span>
+<span className="block">{"  })"}</span>
+<span className="block">{"  .limit("}<span className="text-warning">{"25"}</span>{")"}</span>
+</div></td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-brand-600 font-medium">0.06</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-brand-600 font-medium">9</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-brand-600 font-medium">25</td>
+</tr>
+<tr className="border-t border-default align-top">
+<td className="border-l-2 border-destructive px-4 py-3"><div className="font-mono text-xs leading-5 whitespace-pre text-foreground">
+<span className="block text-foreground-lighter">{"// 2. sorted by title: "}<span className="text-destructive font-medium">{"not planned"}</span></span>
+<span className="block">{"supabase"}</span>
+<span className="block">{"  .from("}<span className="text-brand-600">{"'todos'"}</span>{")"}</span>
+<span className="block">{"  .select("}<span className="text-brand-600">{"'*'"}</span>{")"}</span>
+<span className="block">{"  .eq("}<span className="text-brand-600">{"'list_id'"}</span>{", "}<span className="text-warning">{"1"}</span>{")"}</span>
+<span className="block">{"  .order("}<span className="text-brand-600">{"'title'"}</span>{")"}</span>
+<span className="block">{"  .limit("}<span className="text-warning">{"25"}</span>{")"}</span>
+</div></td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">41.1</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">24,655</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">50,050</td>
+</tr>
+<tr className="border-t border-default align-top">
+<td className="border-l-2 border-destructive px-4 py-3"><div className="font-mono text-xs leading-5 whitespace-pre text-foreground">
+<span className="block text-foreground-lighter">{"// 3. only unfinished, page 401: "}<span className="text-destructive font-medium">{"not planned"}</span></span>
+<span className="block">{"supabase"}</span>
+<span className="block">{"  .from("}<span className="text-brand-600">{"'todos'"}</span>{")"}</span>
+<span className="block">{"  .select("}<span className="text-brand-600">{"'*'"}</span>{")"}</span>
+<span className="block">{"  .eq("}<span className="text-brand-600">{"'list_id'"}</span>{", "}<span className="text-warning">{"1"}</span>{")"}</span>
+<span className="block">{"  .eq("}<span className="text-brand-600">{"'done'"}</span>{", "}<span className="text-warning">{"false"}</span>{")"}</span>
+<span className="block">{"  .range("}<span className="text-warning">{"10000"}</span>{", "}<span className="text-warning">{"10024"}</span>{")"}</span>
+</div></td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">2.5</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">3,447</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">15,037</td>
+</tr>
+<tr className="border-t border-default align-top">
+<td className="border-l-2 border-destructive px-4 py-3"><div className="font-mono text-xs leading-5 whitespace-pre text-foreground">
+<span className="block text-foreground-lighter">{"// 4. with an exact count: "}<span className="text-destructive font-medium">{"not planned"}</span></span>
+<span className="block">{"supabase"}</span>
+<span className="block">{"  .from("}<span className="text-brand-600">{"'todos'"}</span>{")"}</span>
+<span className="block">{"  .select("}<span className="text-brand-600">{"'*'"}</span>{", { count: "}<span className="text-brand-600">{"'exact'"}</span>{" })"}</span>
+<span className="block">{"  .eq("}<span className="text-brand-600">{"'list_id'"}</span>{", "}<span className="text-warning">{"1"}</span>{")"}</span>
+<span className="block">{"  .limit("}<span className="text-warning">{"25"}</span>{")"}</span>
+</div></td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">29.7</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">24,664</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">50,075</td>
+</tr>
+<tr className="border-t border-default align-top">
+<td className="border-l-2 border-destructive px-4 py-3"><div className="font-mono text-xs leading-5 whitespace-pre text-foreground">
+<span className="block text-foreground-lighter">{"// 5. newest 25 across every list: "}<span className="text-destructive font-medium">{"not planned"}</span></span>
+<span className="block">{"supabase"}</span>
+<span className="block">{"  .from("}<span className="text-brand-600">{"'todos'"}</span>{")"}</span>
+<span className="block">{"  .select("}<span className="text-brand-600">{"'*'"}</span>{")"}</span>
+<span className="block">{"  .order("}<span className="text-brand-600">{"'created_at'"}</span>{", {"}</span>
+<span className="block">{"    ascending: "}<span className="text-warning">{"false"}</span>{","}</span>
+<span className="block">{"  })"}</span>
+<span className="block">{"  .limit("}<span className="text-warning">{"25"}</span>{")"}</span>
+</div></td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">156</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">94,175</td>
+<td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-destructive font-medium">4,237,860</td>
+</tr>
+</tbody>
+</table>
+</div>
 
-// 1. newest 25 in a list: the one we planned
-await todos().eq('list_id', 1).order('created_at', { ascending: false }).limit(25)
-// 2. same list, sorted by title
-await todos().eq('list_id', 1).order('title').limit(25)
-// 3. same list, only unfinished, page 401
-await todos().eq('list_id', 1).eq('done', false).range(10000, 10024)
-// 4. same list, with an exact count
-await supabase.from('todos').select('*', { count: 'exact' }).eq('list_id', 1).limit(25)
-// 5. newest 25 across every list
-await todos().order('created_at', { ascending: false }).limit(25)
-```
-
-| Request                         |   ms | Buffers | Rows scanned |
-| ------------------------------- | ---: | ------: | -----------: |
-| 1. Newest 25 in a list          | 0.06 |       9 |           25 |
-| 2. Sorted by title              | 41.1 |  24,655 |       50,050 |
-| 3. Only unfinished, page 401    |  2.5 |   3,447 |       15,037 |
-| 4. With an exact count          | 29.7 |  24,664 |       50,075 |
-| 5. Newest 25 across every list  |  156 |  94,175 |    4,237,860 |
-
-The last one reads every todo in the database. RLS hides the other users' rows, but it has to look at each of them to know that. One request, 736 MB of buffers and 156 ms, and anyone with an account can send it in a loop 😬
+The last one reads every todo in the database. RLS hides the other users' rows, but it has to look at each of them to know that. One request, 736 MB of buffers and 156 ms.
 
 So the tables move to a schema PostgREST doesn't expose:
 
@@ -152,8 +216,14 @@ alter table public.lists set schema private;
 alter table public.todos set schema private;
 
 -- postgres lets everyone execute a new function: from now on, only what we grant
-alter default privileges revoke execute on functions from public;
-alter default privileges in schema public revoke execute on functions from anon, authenticated;
+alter default privileges
+  revoke execute on functions
+  from public;
+
+alter default privileges
+  in schema public
+  revoke execute on functions
+  from anon, authenticated;
 ```
 
 PostgREST only exposes `public`, so `private` is out of reach: clients can no longer name a table, a column, a filter or a sort. RLS stays exactly as it was, because it's the same tables. The API becomes a set of functions in `public`, so clients call them without naming a schema. Each one returns rows of a view, and the view exists only to give them a type:
@@ -164,7 +234,10 @@ create view public.todos with (security_invoker = true) as
   from private.todos t
   where false;
 
-revoke all on public.todos from anon, authenticated;   -- a type, never a table
+-- a type, never a table
+revoke all
+  on public.todos
+  from anon, authenticated;
 ```
 
 The functions follow one rule that matters more than anything else in this post: **they must inline**. Postgres can paste the body of a `language sql` function into the query that calls it, as if you'd written the subquery by hand. The planner then sees straight through the call: real estimates, real indexes, one plan. A function that doesn't inline is a black box that runs a second, separate plan every time.
@@ -175,9 +248,11 @@ On the client, a read is an RPC, and the client still picks its columns:
 
 ```ts
 const { data } = await supabase
-  .rpc('list_todos', { list_id: 1 }, { get: true })
+  .rpc('todos', { list_id: 1 }, { get: true })
   .select('id, title, done')
 ```
+
+It's named after the table on purpose: `.from('todos').eq('list_id', 1)` becomes `.rpc('todos', { list_id: 1 })`.
 
 PostgREST wraps the function in a `select` of just those columns, Postgres inlines it, and the plan is the one you'd get querying the table by hand.
 
@@ -189,7 +264,7 @@ Remember page 2,000? With `.range()`, Postgres walks past 50,000 todos to throw 
 create index todos_by_list
   on private.todos (list_id, created_at, id);
 
-create function public.list_todos(
+create function public.todos(
   list_id          bigint,
   after_created_at timestamptz default null,
   after_id         bigint      default null,
@@ -213,28 +288,28 @@ as $$
     exists (
       select 1
       from private.lists l
-      where l.id = list_todos.list_id
+      where l.id = todos.list_id
     )
-    and t.list_id = list_todos.list_id
+    and t.list_id = todos.list_id
     -- cursor: everything older than the last todo you saw
     and (t.created_at, t.id) < (
       case
-        when list_todos.after_created_at is null then 'infinity'::timestamptz
-        else list_todos.after_created_at
+        when todos.after_created_at is null then 'infinity'::timestamptz
+        else todos.after_created_at
       end,
       case
-        when list_todos.after_id is null then 9223372036854775807
-        else list_todos.after_id
+        when todos.after_id is null then 9223372036854775807
+        else todos.after_id
       end
     )
   order by t.created_at desc, t.id desc
   limit case
-    when list_todos.page_size is null then 25
-    else least(greatest(list_todos.page_size, 1), 100)
+    when todos.page_size is null then 25
+    else least(greatest(todos.page_size, 1), 100)
   end
 $$;
 
-grant execute on function public.list_todos to authenticated;
+grant execute on function public.todos to authenticated;
 ```
 
 What each piece does:
@@ -249,7 +324,14 @@ We did give up one thing here: clients can't pick the sort order anymore. The sk
 
 Here's what the cursor buys, page by page, on our power user's biggest list:
 
-![Page 2,000 touches 24,604 buffers with OFFSET, 31 with a cursor](/images/blog/2026-12-01-patterns-for-high-performance-supabase/page-depth.png)
+<Img
+  alt="Page 2,000 touches 24,604 buffers with OFFSET, 31 with a cursor"
+  src={{
+    light: '/images/blog/2026-12-01-patterns-for-high-performance-supabase/buffers-per-page-light.png',
+    dark: '/images/blog/2026-12-01-patterns-for-high-performance-supabase/buffers-per-page-dark.png',
+  }}
+  zoomable={true}
+/>
 
 The first page is a wash: the standard query touches 9 buffers, ours 12, the extra 3 being the guard checking the list. By page 50 the offset costs 22x as much, by page 500 it's 190x, and by page 2,000 it's 24,604 buffers against 31. Every page through the function reads exactly 25 todos, for 12 to 31 buffers depending on how scattered those 25 are on disk. In time, page 2,000 takes 28.4 ms with the offset and 0.06 ms with the cursor.
 
@@ -263,43 +345,48 @@ set local role authenticated;
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000001"}', true);
 
 explain (analyze, buffers, costs off, timing off, summary off)
-select * from list_todos(1, '2025-01-07 23:31:00+00', 3596201);
+select * from todos(1, '2025-01-07 23:31:00+00', 3596201);
 
 rollback;
 ```
 
-```
-Limit (actual rows=25 loops=1)
-  Buffers: shared hit=31
-  InitPlan 2
-    ->  Index Scan using lists_pkey on lists l (actual rows=1 loops=1)
-          Index Cond: (id = '1'::bigint)
-          Filter: (owner_id = (InitPlan 1).col1)
-  ->  Result (actual rows=25 loops=1)
-        One-Time Filter: (InitPlan 2).col1
-        ->  Index Scan Backward using todos_by_list on todos t (actual rows=25 loops=1)
-              Index Cond: ((list_id = '1'::bigint) AND (ROW(created_at, id) <
-                ROW('2025-01-07 23:31:00+00'::timestamp with time zone, '3596201'::bigint)))
-              Filter: (owner_id = (InitPlan 3).col1)
-```
+<div className="not-prose my-6 overflow-x-auto rounded-lg border border-default bg-surface-75 py-4 font-mono text-xs leading-6 whitespace-pre">
+<div className="min-w-max">
+  <span className="block px-5"><span className="text-foreground">{"Limit"}</span><span className="text-foreground-lighter">{" (actual rows=25 loops=1)"}</span></span>
+  <span className="block border-l-2 border-brand-default bg-brand-300/20 dark:bg-brand-300/40 pl-[18px] pr-5"><span className="text-foreground-lighter">{"  "}</span><span className="text-foreground-light">{"Buffers:"}</span><span className="text-brand-600 font-medium">{" shared hit=31"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"  "}</span><span className="text-foreground-light">{"InitPlan 2"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"    ->  "}</span><span className="text-foreground">{"Index Scan using lists_pkey on lists l"}</span><span className="text-foreground-lighter">{" (actual rows=1 loops=1)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"          "}</span><span className="text-foreground-light">{"Index Cond:"}</span><span className="text-foreground">{" (id = '1'::bigint)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"          "}</span><span className="text-foreground-light">{"Filter:"}</span><span className="text-foreground">{" (owner_id = (InitPlan 1).col1)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"  ->  "}</span><span className="text-foreground">{"Result"}</span><span className="text-foreground-lighter">{" (actual rows=25 loops=1)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"        "}</span><span className="text-foreground-light">{"One-Time Filter:"}</span><span className="text-foreground">{" (InitPlan 2).col1"}</span></span>
+  <span className="block border-l-2 border-brand-default bg-brand-300/20 dark:bg-brand-300/40 pl-[18px] pr-5"><span className="text-foreground-lighter">{"        ->  "}</span><span className="text-brand-600 font-medium">{"Index Scan Backward using todos_by_list on todos t"}</span><span className="text-foreground-lighter">{" (actual rows=25 loops=1)"}</span></span>
+  <span className="block border-l-2 border-brand-default bg-brand-300/20 dark:bg-brand-300/40 pl-[18px] pr-5"><span className="text-foreground-lighter">{"              "}</span><span className="text-foreground-light">{"Index Cond:"}</span><span className="text-brand-600 font-medium">{" ((list_id = '1'::bigint) AND (ROW(created_at, id) <"}</span></span>
+  <span className="block border-l-2 border-brand-default bg-brand-300/20 dark:bg-brand-300/40 pl-[18px] pr-5"><span className="text-foreground-lighter">{"                "}</span><span className="text-brand-600 font-medium">{"ROW('2025-01-07 23:31:00+00'::timestamp with time zone,"}</span></span>
+  <span className="block border-l-2 border-brand-default bg-brand-300/20 dark:bg-brand-300/40 pl-[18px] pr-5"><span className="text-foreground-lighter">{"                    "}</span><span className="text-brand-600 font-medium">{"'3596201'::bigint)))"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"              "}</span><span className="text-foreground-light">{"Filter:"}</span><span className="text-foreground">{" (owner_id = (InitPlan 3).col1)"}</span></span>
+</div>
+</div>
 
 Reading Postgres plans in full is beyond this post ([the docs](https://www.postgresql.org/docs/current/using-explain.html) cover it well). Four things to notice here:
 
-- **There's no `Function Scan`.** The function inlined: Postgres planned `list_todos` as if we'd written the query by hand.
+- **There's no `Function Scan`.** The function inlined: Postgres planned `todos` as if we'd written the query by hand.
 - **`Index Scan Backward using todos_by_list`.** The index supplies the order, so there's no `Sort`.
 - **The cursor is in the `Index Cond`.** Postgres jumps straight to the right spot instead of walking past 40,000 todos.
 - **`rows=25`, `shared hit=31`.** It read 25 todos to return 25, and touched 31 buffers. Page 1 touches 12.
 
 Now let's break it. Swap the `case` expressions for `coalesce`, and send the cursor through PostgREST, which passes it as bound parameters:
 
-```
-->  Index Scan Backward using todos_by_list on todos t (actual rows=25 loops=1)
-      Index Cond: (list_id = $1)
-      Filter: ((owner_id = (InitPlan 3).col1) AND
-        (ROW(created_at, id) < ROW(COALESCE($2, 'infinity'::timestamp with time zone),
-                                   COALESCE($3, '9223372036854775807'::bigint))))
-      Rows Removed by Filter: 40000
-```
+<div className="not-prose my-6 overflow-x-auto rounded-lg border border-default bg-surface-75 py-4 font-mono text-xs leading-6 whitespace-pre">
+<div className="min-w-max">
+  <span className="block px-5"><span className="text-foreground-lighter">{"->  "}</span><span className="text-foreground">{"Index Scan Backward using todos_by_list on todos t"}</span><span className="text-foreground-lighter">{" (actual rows=25 loops=1)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"      "}</span><span className="text-foreground-light">{"Index Cond:"}</span><span className="text-foreground">{" (list_id = $1)"}</span></span>
+  <span className="block border-l-2 border-destructive bg-destructive-200 pl-[18px] pr-5"><span className="text-foreground-lighter">{"      "}</span><span className="text-foreground-light">{"Filter:"}</span><span className="text-destructive font-medium">{" ((owner_id = (InitPlan 3).col1) AND"}</span></span>
+  <span className="block border-l-2 border-destructive bg-destructive-200 pl-[18px] pr-5"><span className="text-foreground-lighter">{"        "}</span><span className="text-destructive font-medium">{"(ROW(created_at, id) < ROW(COALESCE($2, 'infinity'::timestamp with time zone),"}</span></span>
+  <span className="block border-l-2 border-destructive bg-destructive-200 pl-[18px] pr-5"><span className="text-foreground-lighter">{"                                   "}</span><span className="text-destructive font-medium">{"COALESCE($3, '9223372036854775807'::bigint))))"}</span></span>
+  <span className="block border-l-2 border-destructive bg-destructive-200 pl-[18px] pr-5"><span className="text-foreground-lighter">{"      "}</span><span className="text-foreground-light">{"Rows Removed by Filter:"}</span><span className="text-destructive font-medium">{" 40000"}</span></span>
+</div>
+</div>
 
 The cursor fell out of the `Index Cond` and into a `Filter`. Same rows back, but Postgres read 40,000 todos and 14,685 buffers to throw them away.
 
@@ -317,7 +404,9 @@ create view public.lists with (security_invoker = true) as
   from private.lists l
   where false;
 
-revoke all on public.lists from anon, authenticated;
+revoke all
+  on public.lists
+  from anon, authenticated;
 
 create index lists_by_owner
   on private.lists (owner_id, id);
@@ -335,7 +424,7 @@ as $$
   limit 25
 $$;
 
--- one unnamed parameter of the parent's row type: PostgREST sees a relationship
+-- a second todos(): one unnamed parameter of the parent's row type is a relationship
 create function public.todos(public.lists)
   returns setof public.todos
   language sql
@@ -349,7 +438,7 @@ as $$
   limit 3
 $$;
 
-grant execute on function public.lists, public.todos to authenticated;
+grant execute on function public.lists, public.todos(public.lists) to authenticated;
 ```
 
 On the client it composes exactly like a table embed:
@@ -433,25 +522,27 @@ select * from list_screen(1);
 rollback;
 ```
 
-```
-Subquery Scan on list_screen (actual rows=25 loops=1)
-  Buffers: shared hit=7
-  ->  Limit (actual rows=25 loops=1)
-        InitPlan 2
-          ->  Index Only Scan using lists_by_owner on lists l (actual rows=1 loops=1)
-                Index Cond: ((owner_id = (InitPlan 1).col1) AND (id = '1'::bigint))
-                Heap Fetches: 0
-        ->  Result (actual rows=25 loops=1)
-              One-Time Filter: (InitPlan 2).col1
-              ->  Index Only Scan using todos_list_screen on todos t (actual rows=25 loops=1)
-                    Index Cond: (list_id = '1'::bigint)
-                    Filter: (owner_id = (InitPlan 3).col1)
-                    Heap Fetches: 0
-```
+<div className="not-prose my-6 overflow-x-auto rounded-lg border border-default bg-surface-75 py-4 font-mono text-xs leading-6 whitespace-pre">
+<div className="min-w-max">
+  <span className="block px-5"><span className="text-foreground">{"Subquery Scan on list_screen"}</span><span className="text-foreground-lighter">{" (actual rows=25 loops=1)"}</span></span>
+  <span className="block border-l-2 border-brand-default bg-brand-300/20 dark:bg-brand-300/40 pl-[18px] pr-5"><span className="text-foreground-lighter">{"  "}</span><span className="text-foreground-light">{"Buffers:"}</span><span className="text-brand-600 font-medium">{" shared hit=7"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"  ->  "}</span><span className="text-foreground">{"Limit"}</span><span className="text-foreground-lighter">{" (actual rows=25 loops=1)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"        "}</span><span className="text-foreground-light">{"InitPlan 2"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"          ->  "}</span><span className="text-foreground">{"Index Only Scan using lists_by_owner on lists l"}</span><span className="text-foreground-lighter">{" (actual rows=1 loops=1)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"                "}</span><span className="text-foreground-light">{"Index Cond:"}</span><span className="text-foreground">{" ((owner_id = (InitPlan 1).col1) AND (id = '1'::bigint))"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"                "}</span><span className="text-foreground-light">{"Heap Fetches:"}</span><span className="text-foreground">{" 0"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"        ->  "}</span><span className="text-foreground">{"Result"}</span><span className="text-foreground-lighter">{" (actual rows=25 loops=1)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"              "}</span><span className="text-foreground-light">{"One-Time Filter:"}</span><span className="text-foreground">{" (InitPlan 2).col1"}</span></span>
+  <span className="block border-l-2 border-brand-default bg-brand-300/20 dark:bg-brand-300/40 pl-[18px] pr-5"><span className="text-foreground-lighter">{"              ->  "}</span><span className="text-brand-600 font-medium">{"Index Only Scan using todos_list_screen on todos t"}</span><span className="text-foreground-lighter">{" (actual rows=25 loops=1)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"                    "}</span><span className="text-foreground-light">{"Index Cond:"}</span><span className="text-foreground">{" (list_id = '1'::bigint)"}</span></span>
+  <span className="block px-5"><span className="text-foreground-lighter">{"                    "}</span><span className="text-foreground-light">{"Filter:"}</span><span className="text-foreground">{" (owner_id = (InitPlan 3).col1)"}</span></span>
+  <span className="block border-l-2 border-brand-default bg-brand-300/20 dark:bg-brand-300/40 pl-[18px] pr-5"><span className="text-foreground-lighter">{"                    "}</span><span className="text-foreground-light">{"Heap Fetches:"}</span><span className="text-brand-600 font-medium">{" 0"}</span></span>
+</div>
+</div>
 
 `Index Only Scan`, and `Heap Fetches: 0`: the table never comes into it.
 
-The first page drops from 12 buffers to 7, and the table is never touched. One surprise: with this index in place, `list_todos` gets the same index-only scan whenever a client asks for just `id, title, done`, because it inlines and the planner can see which columns are used. `list_screen` makes that the only thing a client can ask for. It's rigid and tightly coupled to one screen, and that's the trade. Now this is as fast as an application can be.
+The first page drops from 12 buffers to 7, and the table is never touched. One surprise: with this index in place, `todos` gets the same index-only scan whenever a client asks for just `id, title, done`, because it inlines and the planner can see which columns are used. `list_screen` makes that the only thing a client can ask for. It's rigid and tightly coupled to one screen, and that's the trade. Now this is as fast as an application can be.
 
 <small>
 
