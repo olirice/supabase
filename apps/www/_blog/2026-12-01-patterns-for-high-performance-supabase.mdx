@@ -1,6 +1,6 @@
 ---
 title: 'Patterns for High Performance Supabase'
-description: 'Four plain Postgres patterns that take a Supabase read from fast by default to provably fast: private tables, inlined API functions, cursor pagination, and tests that assert the plan.'
+description: 'Hide the tables, expose inlined functions, page with a cursor and read the plan: how a Supabase app goes from fast by default to as fast as Postgres can serve it.'
 author: oli_rice
 date: '2026-12-01'
 categories:
@@ -12,746 +12,449 @@ tags:
 toc_depth: 2
 ---
 
-The fastest apps have always kept their logic next to their data. Constraints, views and functions run one hop from the rows they touch. For decades, pulling that off took a team of DBAs.
+No amount of application code can make up for an extra network hop. The fastest way to serve a request is to hand the database the whole thing: who's asking, what they can see, and everything they want, all at once. Then it plans one query and runs it right next to the data.
 
-Supabase made it the default. Access rules are RLS policies, the API comes from the schema, and a request becomes a single SQL statement: no ORM, no N+1, no app server filtering rows in memory. Out of the box, that's shockingly fast.
+Colocating compute with data: that's the shape every application that makes it to scale is pushed into once the bottlenecks arrive. Supabase makes it ergonomic to start there. Out of the box, it's shockingly efficient.
 
-With a little effort, it can also be provably fast. In this post we'll take one read from fast by default to fast by construction: planned, indexed, bounded, and checked in CI. As fast as an app backed by a relational database can be, with receipts.
+That shape is also wildly flexible. Any client can filter, sort and embed whatever it likes, which is exactly what you want when you're getting something off the ground. For 99% of applications, you'll run out of users before you run out of headroom.
 
-Our test subject is the most mission-critical workload on the internet: a blog's comment section. Members read a post's comments, newest first, 25 at a time. Our busiest post has 50,050 comments, because it was about tabs versus spaces. Nothing less than a stable p99.9 will do 😉
+But what about when you need pathological performance? Give up some flexibility, accept a little ceremony, and you get the fastest application a relational database can serve. Let's prove it.
 
-To demonstrate what we're working towards, here's the client call we'll have at the end of the post, a page of comments with each comment's latest replies:
+Everything here is packaged as an agent skill, `proof-carrying-reads`. Point your agent at it, and it builds these patterns and the tests that prove them. This post is the why: what the skill does and what you get for it, without every gritty detail of how it checks its work.
+
+Our mission-critical application is a todo app. Our power user has a single list with 50,000 todos. With that much to do, they can't afford to spend time waiting on a wobbly p99.9 latency.
+
+Out of the box, Supabase lets any client ask for anything. That's the flexibility we praised. It also means any curious client can go down an access path we never planned or optimized for: sorting 50,000 todos by title, or jumping straight to page 2,000. Unless you plan for them, Postgres can't handle those efficiently.
+
+Here's where we're heading: a page of lists, each with its latest todos:
 
 ```ts
 const { data } = await supabase
-  .schema('api')
-  .rpc('post_comments', { post_id: 11 }, { get: true })
-  .select('id, body, created_at, latest_replies(body, created_at)')
+  .rpc('lists', {}, { get: true })
+  .select('id, todos(title, done)')
 ```
 
-and the test that keeps it honest:
-
-```
-ok 1 - both functions inline into one plan
-ok 2 - no sequential scans, no sorts
-ok 3 - replies come from replies_by_comment
-ok 4 - at most 25 x 3 replies read
-ok 5 - the comment with 20,000 replies returns 3
-```
-
-By the end, the comment section does a tenth of the disk reads it used to, and its p99.9 at full load drops from 23 ms to 4 ms. Page 2,000 costs the same as page 1. A member sending a query nobody planned for can't drag everyone else's tail along with it. And clients still embed replies in the same request.
-
-No extensions, no new services. Four patterns, all plain Postgres, on the Supabase stack you already run:
-
-1. Tables live in a schema the API doesn't expose.
-2. The API is a set of SQL functions that inline into the request's query.
-3. Each function decides how a client may filter and page, and an index serves exactly that.
-4. Tests assert the properties that keep it fast: plan shape, rows read, who never touches what.
-
-We'll build the one read both ways, the standard setup and the patterns, and measure them against the same 4.2M comments. Every SQL snippet below runs as-is, top to bottom, on a fresh Supabase database (`supabase start` will do), and gives the results shown. The benchmark scripts are at the end.
+If that looks familiar, it should. On tables it's `.from('lists')` instead of `.rpc('lists')`. The SDK code barely changes, and underneath we get some great properties.
 
 ## The setup
 
-So first things first, the standard version, done well. Tables in `public`, the RLS helper from the docs, and the index the comment section needs:
+So first things first, the standard version, done well:
 
 ```sql
--- who belongs to which blog, read only by the RLS helper below
-create schema private;
-grant usage on schema private to authenticated;
-
-create table private.members (
-  blog_id bigint not null,
-  user_id uuid   not null,
-  primary key (user_id, blog_id)
+create table public.lists (
+  id       bigint generated by default as identity primary key,
+  owner_id uuid not null default auth.uid()
 );
 
-create function private.user_blog_ids()
-returns setof bigint
-language sql stable security definer set search_path = ''
-as $$
-  select blog_id from private.members where user_id = (select auth.uid())
-$$;
-
--- the comment section, in public
-create table public.posts (
-  id      bigint primary key,
-  blog_id bigint not null
-);
-
-create table public.comments (
+create table public.todos (
   id         bigint generated by default as identity primary key,
-  blog_id    bigint not null,
-  post_id    bigint not null references public.posts (id),
-  body       text not null,
-  created_at timestamptz not null
+  list_id    bigint not null references public.lists (id),
+  owner_id   uuid not null default auth.uid(),
+  title      text not null,
+  done       boolean not null default false,
+  notes      text,
+  created_at timestamptz not null default now()
 );
 
-create table public.replies (
-  id         bigint generated by default as identity primary key,
-  blog_id    bigint not null,
-  comment_id bigint not null references public.comments (id),
-  body       text not null,
-  created_at timestamptz not null
-);
+-- a list's todos, newest first
+create index on public.todos (list_id, created_at desc);
 
--- a post's comments, newest first, and a comment's replies, newest first
-create index on public.comments (post_id, created_at desc);
-create index on public.replies (comment_id, created_at desc);
+alter table public.lists enable row level security;
+alter table public.todos enable row level security;
 
--- members of a blog can read it
-alter table public.posts    enable row level security;
-alter table public.comments enable row level security;
-alter table public.replies  enable row level security;
-
-create policy members_read
-  on public.posts
+create policy own_lists
+  on public.lists
   for select
   to authenticated
-  using (blog_id in (select private.user_blog_ids()));
+  using (owner_id = (select auth.uid()));
 
-create policy members_read
-  on public.comments
+create policy own_todos
+  on public.todos
   for select
   to authenticated
-  using (blog_id in (select private.user_blog_ids()));
-
-create policy members_read
-  on public.replies
-  for select
-  to authenticated
-  using (blog_id in (select private.user_blog_ids()));
+  using (owner_id = (select auth.uid()));
 ```
 
-`private.members` backs RLS for both setups. It isn't what we're comparing, so it lives out of the way from the start.
+The list screen never shows `notes`; it only needs a title and a checkbox. Hold that thought.
 
-Now the data: 1,000 blogs with 10 posts each. Like real blogs, they follow a power law: each of blog 1's posts has 50,050 comments, each of blog 1,000's has 100. Post 11 on blog 1 is the tabs-versus-spaces thread, and its newest comment has 20,000 replies. User `...0001` is a member of blog 1, `...0002` of blog 2, and so on. That's 4.2M comments and about 1 GB per copy with indexes, on a Postgres with Supabase Micro's 128 MB of `shared_buffers`, so most of it doesn't fit in memory.
+The data is 10,000 lists across 1,000 users. Sizes follow a power law: our power user's lists hold 50,050 todos each, the smallest hold 100. Todos arrive over time, so each list's todos are spread across the whole table rather than stored side by side. That's 4.2M todos and 1 GB, on a Postgres with Supabase Micro's 128 MB of `shared_buffers`, so most of it doesn't fit in memory.
 
 <BlogCollapsible title="Load the data (about 30 seconds)">
 
 ```sql
--- 1,000 blogs with 10 posts each. User ...0001 is a member of blog 1, ...0002 of blog 2, and so on.
-insert into private.members
-select b, ('00000000-0000-0000-0000-' || lpad(b::text, 12, '0'))::uuid
-from generate_series(1, 1000) b;
+-- 1,000 users with 10 lists each. User u's lists hold 50,000 / u + 50 todos:
+-- 50,050 for user 1 (lists 1 to 10), 100 for user 1,000.
+-- Todo n of a list is created n minutes after 2025-01-01, so lists interleave on disk.
+insert into public.lists (id, owner_id)
+select (u - 1) * 10 + k, ('00000000-0000-0000-0000-' || lpad(u::text, 12, '0'))::uuid
+from generate_series(1, 1000) u, generate_series(1, 10) k;
 
-insert into public.posts
-select b * 10 + k, b
-from generate_series(1, 1000) b, generate_series(1, 10) k;
+select setval(pg_get_serial_sequence('public.lists', 'id'), 10000);
 
--- blog b's posts get 50,000 / b + 50 comments: 50,050 each on blog 1, 100 on blog 1,000
-insert into public.comments (blog_id, post_id, body, created_at)
-select b, b * 10 + k, repeat(md5(n::text), 3), timestamptz '2025-01-01 00:00Z' + n * interval '1 minute'
-from generate_series(1, 1000) b, generate_series(1, 10) k, generate_series(1, 50000 / b + 50) n;
+insert into public.todos (list_id, owner_id, title, done, notes, created_at)
+select
+  l.id,
+  l.owner_id,
+  'Todo #' || n,
+  n % 3 = 0,
+  repeat(md5(l.id::text || '-' || n), 3),
+  timestamptz '2025-01-01 00:00+00' + n * interval '1 minute'
+from generate_series(1, 50050) n
+join public.lists l on n <= 50000 / ((l.id - 1) / 10 + 1) + 50
+order by n, l.id;
 
--- post 11's comments get 0 to 6 replies; its newest comment gets 20,000
-insert into public.replies (blog_id, comment_id, body, created_at)
-select 1, c.id, 'reply ' || k, c.created_at + k * interval '1 second'
-from public.comments c, generate_series(1, (c.id % 7)::int) k
-where c.post_id = 11;
-
-insert into public.replies (blog_id, comment_id, body, created_at)
-select 1, (select id from public.comments where post_id = 11 order by created_at desc limit 1),
-       'no.', timestamptz '2025-02-01 00:00Z' + k * interval '1 second'
-from generate_series(1, 20000) k;
-
-vacuum analyze public.posts, public.comments, public.replies, private.members;
+vacuum analyze public.lists, public.todos;
 ```
 
 </BlogCollapsible>
 
-## Namespace
+## Measuring progress
 
-Next, the same tables again, in the `private` schema, which PostgREST doesn't expose. We copy the rows rather than move them, so both setups stay side by side for the comparisons:
+We'll measure one thing: buffers. A buffer is an 8 KB page of data, and every query touches some to find its rows. Touch fewer, and latency, CPU and disk IO all improve. Where it helps, we'll show milliseconds too.
 
-```sql
-create table private.posts (
-  id      bigint primary key,
-  blog_id bigint not null
-);
+## Hide the tables, expose functions
 
-create table private.comments (
-  id         bigint generated by default as identity primary key,
-  blog_id    bigint not null,
-  post_id    bigint not null references private.posts (id),
-  body       text not null,
-  created_at timestamptz not null
-);
+First, the problem. The standard setup answers whatever a client asks. Here are five supabase-js requests against our well-indexed `public.todos`, sent as our power user:
 
-create table private.replies (
-  id         bigint generated by default as identity primary key,
-  blog_id    bigint not null,
-  comment_id bigint not null references private.comments (id),
-  body       text not null,
-  created_at timestamptz not null
-);
+```ts
+const todos = () => supabase.from('todos').select('*')
 
--- the same RLS as before
-alter table private.posts    enable row level security;
-alter table private.comments enable row level security;
-alter table private.replies  enable row level security;
-
-create policy members_read
-  on private.posts
-  for select
-  to authenticated
-  using (blog_id in (select private.user_blog_ids()));
-
-create policy members_read
-  on private.comments
-  for select
-  to authenticated
-  using (blog_id in (select private.user_blog_ids()));
-
-create policy members_read
-  on private.replies
-  for select
-  to authenticated
-  using (blog_id in (select private.user_blog_ids()));
-
--- the api's functions run as the caller, so the caller needs to read the tables (RLS still applies)
-grant select on private.posts, private.comments, private.replies to authenticated;
-
--- the same rows
-insert into private.posts    select * from public.posts;
-insert into private.comments overriding system value select * from public.comments;
-insert into private.replies  overriding system value select * from public.replies;
-vacuum analyze private.posts, private.comments, private.replies;
+// 1. newest 25 in a list: the one we planned
+await todos().eq('list_id', 1).order('created_at', { ascending: false }).limit(25)
+// 2. same list, sorted by title
+await todos().eq('list_id', 1).order('title').limit(25)
+// 3. same list, only unfinished, page 401
+await todos().eq('list_id', 1).eq('done', false).range(10000, 10024)
+// 4. same list, with an exact count
+await supabase.from('todos').select('*', { count: 'exact' }).eq('list_id', 1).limit(25)
+// 5. newest 25 across every list
+await todos().order('created_at', { ascending: false }).limit(25)
 ```
 
-In **Settings → API → Exposed schemas**, add `api` (and drop `public` once nothing uses its tables). Clients can no longer name a table, a column, a filter or a sort. RLS stays exactly as it was, so the tables are as safe as before, and now unreachable from outside too.
+| Request                         |   ms | Buffers | Rows scanned |
+| ------------------------------- | ---: | ------: | -----------: |
+| 1. Newest 25 in a list          | 0.06 |       9 |           25 |
+| 2. Sorted by title              | 41.1 |  24,655 |       50,050 |
+| 3. Only unfinished, page 401    |  2.5 |   3,447 |       15,037 |
+| 4. With an exact count          | 29.7 |  24,664 |       50,075 |
+| 5. Newest 25 across every list  |  156 |  94,175 |    4,237,860 |
 
-## Public API
+The last one reads every todo in the database. RLS hides the other users' rows, but it has to look at each of them to know that. One request, 736 MB of buffers and 156 ms, and anyone with an account can send it in a loop 😬
 
-The API we'll expose is a set of functions in `api`. Each one returns rows of a view, and the view exists only to give them a type:
+So the tables move to a schema PostgREST doesn't expose:
 
 ```sql
-create schema api;
-grant usage on schema api to authenticated;
+create schema private;
+grant usage on schema private to authenticated;
 
-create view api.comments with (security_invoker = true) as
-select c.id, c.body, c.created_at
-from private.comments c
-where false;
+-- rows, indexes, grants and RLS policies all move with the tables
+alter table public.lists set schema private;
+alter table public.todos set schema private;
+
+-- postgres lets everyone execute a new function: from now on, only what we grant
+alter default privileges revoke execute on functions from public;
+alter default privileges in schema public revoke execute on functions from anon, authenticated;
 ```
 
-The view lists exactly the columns we mean to expose. `blog_id` isn't among them: it's there for RLS, and no client should come to depend on it. Neither is `post_id`, because the client already knows which post it asked for. Nothing in `api` is granted by default, so the view is a type and never a table anyone can query.
+PostgREST only exposes `public`, so `private` is out of reach: clients can no longer name a table, a column, a filter or a sort. RLS stays exactly as it was, because it's the same tables. The API becomes a set of functions in `public`, so clients call them without naming a schema. Each one returns rows of a view, and the view exists only to give them a type:
+
+```sql
+create view public.todos with (security_invoker = true) as
+  select t.id, t.list_id, t.title, t.done, t.notes, t.created_at
+  from private.todos t
+  where false;
+
+revoke all on public.todos from anon, authenticated;   -- a type, never a table
+```
 
 The functions follow one rule that matters more than anything else in this post: **they must inline**. Postgres can paste the body of a `language sql` function into the query that calls it, as if you'd written the subquery by hand. The planner then sees straight through the call: real estimates, real indexes, one plan. A function that doesn't inline is a black box that runs a second, separate plan every time.
 
-Inlining has a short list of requirements: `language sql`, one `select`, `stable` or `immutable`, not `security definer`, not `strict`, and no `set` clause. That last one bites, because `set search_path = ''` is a reflex for anyone who's read a security guide. So we qualify every name instead (`private.comments`, `c.created_at`, `post_comments.post_id`) and leave `search_path` alone.
+One trap: Supabase's security advisor flags every function here with "Function Search Path Mutable", and its suggested fix, `set search_path = ''`, stops a function inlining. Qualify every name instead, as these functions do, and leave that warning be.
 
-On the client, a read is an RPC:
+On the client, a read is an RPC, and the client still picks its columns:
 
 ```ts
 const { data } = await supabase
-  .schema('api')
-  .rpc('post_comments', { post_id: 11 }, { get: true })
+  .rpc('list_todos', { list_id: 1 }, { get: true })
+  .select('id, title, done')
 ```
 
-PostgREST turns that into a `select` over the function, Postgres inlines it, and the plan is the one you'd get querying the table by hand. More on how we check that in a minute.
+PostgREST wraps the function in a `select` of just those columns, Postgres inlines it, and the plan is the one you'd get querying the table by hand.
 
 ## Pagination
 
-Here's the whole access path, an index and a function:
+Remember page 2,000? With `.range()`, Postgres walks past 50,000 todos to throw most of them away: 24,604 buffers and 28 ms. Here's the access path that fixes it, an index and a function:
 
 ```sql
-create index comments_by_post on private.comments (post_id, created_at, id);
+create index todos_by_list
+  on private.todos (list_id, created_at, id);
 
-create function api.post_comments(
-  post_id          bigint,
+create function public.list_todos(
+  list_id          bigint,
   after_created_at timestamptz default null,
   after_id         bigint      default null,
   page_size        int         default 25
 )
-returns setof api.comments
-language sql stable rows 100
+  returns setof public.todos
+  language sql
+  stable
+  rows 100
 as $$
-  select c.id, c.body, c.created_at
-  from private.comments c
-  where exists (select 1 from private.posts p where p.id = post_comments.post_id)
-    and c.post_id = post_comments.post_id
-    and (c.created_at, c.id) < (
-      case when post_comments.after_created_at is null then 'infinity'::timestamptz
-           else post_comments.after_created_at end,
-      case when post_comments.after_id is null then 9223372036854775807 else post_comments.after_id end)
-  order by c.created_at desc, c.id desc
-  limit case when post_comments.page_size is null then 25
-             else least(greatest(post_comments.page_size, 1), 100) end
+  select
+    t.id,
+    t.list_id,
+    t.title,
+    t.done,
+    t.notes,
+    t.created_at
+  from private.todos t
+  where
+    -- guard: is this your list?
+    exists (
+      select 1
+      from private.lists l
+      where l.id = list_todos.list_id
+    )
+    and t.list_id = list_todos.list_id
+    -- cursor: everything older than the last todo you saw
+    and (t.created_at, t.id) < (
+      case
+        when list_todos.after_created_at is null then 'infinity'::timestamptz
+        else list_todos.after_created_at
+      end,
+      case
+        when list_todos.after_id is null then 9223372036854775807
+        else list_todos.after_id
+      end
+    )
+  order by t.created_at desc, t.id desc
+  limit case
+    when list_todos.page_size is null then 25
+    else least(greatest(list_todos.page_size, 1), 100)
+  end
 $$;
 
--- postgres lets everyone execute a new function: only members may
-revoke execute on function api.post_comments from public;
-grant execute on function api.post_comments to authenticated;
+grant execute on function public.list_todos to authenticated;
 ```
 
-Every line is there for a reason:
+What each piece does:
 
-- **A cursor, not an offset.** The client passes the last comment it has, `(created_at, id)`, and the index jumps straight to the next one. `offset 40000` walks past 40,000 comments to throw them away.
-- **The index matches the function exactly.** Equality column, then the sort column, then the primary key as a tiebreaker. Every predicate becomes an index condition, the index supplies the order, and `limit` stops the scan early.
-- **`case`, not `coalesce`.** Under RLS, Postgres only turns leakproof predicates into index conditions. `coalesce(after_created_at, 'infinity')` isn't one once the cursor arrives as a bound parameter, which is how PostgREST sends it, so it becomes a filter checked row by row. On page 1,601 of our busiest post we measured 40,000 comments read and thrown away to return 25. Same meaning, very different plan.
-- **The page size is clamped.** Ask for 10,000 comments and you get 100.
-- **Only members can call it.** Postgres lets everyone execute a new function, so we revoke that before granting `authenticated`.
-- **The `exists` guard runs first.** It reads one post row, under RLS. If you can't see the post, Postgres skips the comment scan entirely.
+- **A cursor, not an offset.** The client passes the last todo it has, and the index jumps straight to the next one. `offset 40000` walks past 40,000 todos to throw them away.
+- **The index matches the function exactly.** Equality column, then the sort column, then the primary key as a tiebreaker.
+- **The page size is clamped.** Ask for 10,000 todos and you get 100.
+- **The `exists` guard runs first.** If it isn't your list, Postgres never scans its todos.
+- **The `case` boilerplate** keeps the cursor on the index under RLS. It's fiddly, and the skill writes it for you.
 
-Here's what the cursor buys, page by page, on the tabs-versus-spaces post:
+We did give up one thing here: clients can't pick the sort order anymore. The skill can generate a menu of sort orders, each backed by its own index, but it's a lot of boilerplate, so we won't go into it here.
 
-![Page 2,000 touches 1,461 buffers with OFFSET, 13 with a cursor](/images/blog/2026-12-01-patterns-for-high-performance-supabase/page-depth.png)
+Here's what the cursor buys, page by page, on our power user's biggest list:
 
-*bench/depth.sql · median of 7 warm runs · Postgres 16, shared_buffers 128 MB*
+![Page 2,000 touches 24,604 buffers with OFFSET, 31 with a cursor](/images/blog/2026-12-01-patterns-for-high-performance-supabase/page-depth.png)
 
-The first page is a wash: the standard query touches 8 buffers, ours 14, the extra 6 being the guard and RLS check on the post. By page 50 the offset costs 3x, by page 500 it's 25x, and somewhere past that the planner gives up on the index and sorts the whole post. Every page through the function costs the same 13 to 15 buffers. Somebody, somewhere, is reading page 2,000 of that thread. Now they can.
+The first page is a wash: the standard query touches 9 buffers, ours 12, the extra 3 being the guard checking the list. By page 50 the offset costs 22x as much, by page 500 it's 190x, and by page 2,000 it's 24,604 buffers against 31. Every page through the function reads exactly 25 todos, for 12 to 31 buffers depending on how scattered those 25 are on disk. In time, page 2,000 takes 28.4 ms with the offset and 0.06 ms with the cursor.
 
-## Testing
+## Reading the plan
 
-A normal test checks that `post_comments` returns the right 25 comments. That test still passes the day someone drops the index, wraps a parameter in `coalesce`, or adds `set search_path` to the function. The rows are fine. The plan isn't.
-
-So we test the plan. `explain (analyze, format json)` gives us every node, its actual rows and how often it ran. One small helper turns that into rows we can query:
-
-```sql
-create schema tests;
-grant usage on schema tests to authenticated;
-
--- run a statement under explain analyze, as the current role, and return every node of its plan
-create function tests.plan_nodes(statement text)
-returns setof jsonb
-language plpgsql
-as $$
-declare
-  plan jsonb;
-begin
-  execute 'explain (analyze, format json) ' || statement into plan;
-  return query
-    select node
-    from jsonb_path_query(plan, 'strict $.**') node
-    where jsonb_typeof(node) = 'object'
-      and node ? 'Node Type';
-end
-$$;
-```
-
-and pgTAP turns those rows into assertions, run as a real member would run them:
+How do we know all that is actually happening? Ask Postgres. `explain (analyze, buffers)` shows the plan it chose, and its `Buffers` line is the metric we've been tracking. Here's page 1,601 of our power user's biggest list, picking up after todo 3596201, the last one on page 1,600:
 
 ```sql
 begin;
-select plan(5);
-
--- a member of blog 1
 set local role authenticated;
-select set_config('request.jwt.claims', '{"sub": "00000000-0000-0000-0000-000000000001"}', true);
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000001"}', true);
 
--- a deep page: the last comment of page 1,600 on the busiest post
-create temp table deep as
-select tests.plan_nodes(
-  format('select * from api.post_comments(11, %L, %s)', last_seen.created_at, last_seen.id)
-) as node
-from (
-  select created_at, id
-  from private.comments
-  where post_id = 11
-  order by created_at desc, id desc
-  offset 39999
-  limit 1
-) last_seen;
+explain (analyze, buffers, costs off, timing off, summary off)
+select * from list_todos(1, '2025-01-07 23:31:00+00', 3596201);
 
-select ok(
-  not exists (select 1 from deep where node->>'Node Type' = 'Function Scan'),
-  'the function inlines: one plan, no black box'
-);
-
-select ok(
-  not exists (select 1 from deep where node->>'Node Type' = 'Seq Scan'),
-  'no sequential scans'
-);
-
-select ok(
-  not exists (select 1 from deep where node->>'Node Type' in ('Sort', 'Incremental Sort')),
-  'an index supplies the order'
-);
-
-select cmp_ok(
-  (
-    select sum((node->>'Actual Rows')::int + coalesce((node->>'Rows Removed by Filter')::int, 0))::int
-    from deep
-    where node->>'Relation Name' = 'comments'
-  ),
-  '<=', 25,
-  'page 1,601 reads 25 rows'
-);
-
--- a member of blog 2 asks for blog 1's post: the guard stops the request before comments is touched
-select set_config('request.jwt.claims', '{"sub": "00000000-0000-0000-0000-000000000002"}', true);
-
-select is(
-  (
-    select array_agg((node->>'Actual Loops')::int)
-    from tests.plan_nodes('select * from api.post_comments(11)') node
-    where node->>'Relation Name' = 'comments'
-  ),
-  array[0],
-  'a non-member never scans comments'  -- the scan is in the plan, and never runs
-);
-
-select * from finish();
 rollback;
 ```
 
 ```
-ok 1 - the function inlines: one plan, no black box
-ok 2 - no sequential scans
-ok 3 - an index supplies the order
-ok 4 - page 1,601 reads 25 rows
-ok 5 - a non-member never scans comments
+Limit (actual rows=25 loops=1)
+  Buffers: shared hit=31
+  InitPlan 2
+    ->  Index Scan using lists_pkey on lists l (actual rows=1 loops=1)
+          Index Cond: (id = '1'::bigint)
+          Filter: (owner_id = (InitPlan 1).col1)
+  ->  Result (actual rows=25 loops=1)
+        One-Time Filter: (InitPlan 2).col1
+        ->  Index Scan Backward using todos_by_list on todos t (actual rows=25 loops=1)
+              Index Cond: ((list_id = '1'::bigint) AND (ROW(created_at, id) <
+                ROW('2025-01-07 23:31:00+00'::timestamp with time zone, '3596201'::bigint)))
+              Filter: (owner_id = (InitPlan 3).col1)
 ```
 
-Good stuff! Now let's break it. Swap the index for a plain one on `post_id`:
+Reading Postgres plans in full is beyond this post ([the docs](https://www.postgresql.org/docs/current/using-explain.html) cover it well). Four things to notice here:
+
+- **There's no `Function Scan`.** The function inlined: Postgres planned `list_todos` as if we'd written the query by hand.
+- **`Index Scan Backward using todos_by_list`.** The index supplies the order, so there's no `Sort`.
+- **The cursor is in the `Index Cond`.** Postgres jumps straight to the right spot instead of walking past 40,000 todos.
+- **`rows=25`, `shared hit=31`.** It read 25 todos to return 25, and touched 31 buffers. Page 1 touches 12.
+
+Now let's break it. Swap the `case` expressions for `coalesce`, and send the cursor through PostgREST, which passes it as bound parameters:
 
 ```
-ok 1 - the function inlines: one plan, no black box
-ok 2 - no sequential scans
-not ok 3 - an index supplies the order
-# Failed test 3: "an index supplies the order"
-not ok 4 - page 1,601 reads 25 rows
-# Failed test 4: "page 1,601 reads 25 rows"
-#     '50050'
-#         <=
-#     '25'
-ok 5 - a non-member never scans comments
-# Looks like you failed 2 tests of 5
+->  Index Scan Backward using todos_by_list on todos t (actual rows=25 loops=1)
+      Index Cond: (list_id = $1)
+      Filter: ((owner_id = (InitPlan 3).col1) AND
+        (ROW(created_at, id) < ROW(COALESCE($2, 'infinity'::timestamp with time zone),
+                                   COALESCE($3, '9223372036854775807'::bigint))))
+      Rows Removed by Filter: 40000
 ```
 
-Or "tidy up" the function with `set search_path = ''` and `coalesce`:
+The cursor fell out of the `Index Cond` and into a `Filter`. Same rows back, but Postgres read 40,000 todos and 14,685 buffers to throw them away.
 
-```
-not ok 1 - the function inlines: one plan, no black box
-# Failed test 1: "the function inlines: one plan, no black box"
-ok 2 - no sequential scans
-ok 3 - an index supplies the order
-not ok 4 - page 1,601 reads 25 rows
-# Failed test 4: "page 1,601 reads 25 rows"
-#     NULL
-#         <=
-#     '25'
-not ok 5 - a non-member never scans comments
-# Failed test 5: "a non-member never scans comments"
-#         have: NULL
-#         want: {0}
-# Looks like you failed 3 tests of 5
-```
-
-Notice tests 2 and 3 pass there. A function that doesn't inline shows up as a single `Function Scan`, so there's no sequential scan to find and no sort to complain about. Every other assertion leans on test 1. It's also why test 5 checks that the `comments` scan is *in the plan and never runs*, rather than just absent: absent passes vacuously.
-
-These run in CI with `supabase test db`. A migration that brings the slow path back fails before it ships.
+The skill turns each of these checks into a test that fails CI the moment it stops being true.
 
 ## Putting it all together
 
-By now you might be thinking: we just gave away the best part of PostgREST. On `public.comments` a client writes `.select('id, body, replies(*)')` and gets a page of comments with their replies in one round trip. Isn't that gone?
+By now you might be thinking: we just gave away the best part of PostgREST. On `public.lists` a client writes `.select('id, todos(*)')` and gets its lists with their todos in one round trip. Isn't that gone?
 
-Nope. A function that takes a row of `api.comments` is a relationship as far as PostgREST is concerned. Clients embed it like a foreign key, and it inlines like everything else. Replies already sit in `private` beside comments. They get one index for the one path, a view for their type, then the relationship:
+It isn't. A function that takes a row of `lists` is a relationship as far as PostgREST is concerned. Clients embed it like a foreign key, and it inlines like everything else:
 
 ```sql
-create index replies_by_comment on private.replies (comment_id, created_at, id);
+create view public.lists with (security_invoker = true) as
+  select l.id
+  from private.lists l
+  where false;
 
-create view api.replies with (security_invoker = true) as
-select r.id, r.body, r.created_at
-from private.replies r
-where false;
+revoke all on public.lists from anon, authenticated;
+
+create index lists_by_owner
+  on private.lists (owner_id, id);
+
+create function public.lists()
+  returns setof public.lists
+  language sql
+  stable
+  rows 25
+as $$
+  select l.id
+  from private.lists l
+  where l.owner_id = (select auth.uid())
+  order by l.id
+  limit 25
+$$;
 
 -- one unnamed parameter of the parent's row type: PostgREST sees a relationship
-create function api.latest_replies(api.comments)
-returns setof api.replies
-language sql stable rows 3
+create function public.todos(public.lists)
+  returns setof public.todos
+  language sql
+  stable
+  rows 3
 as $$
-  select r.id, r.body, r.created_at
-  from private.replies r
-  where r.comment_id = ($1).id
-  order by r.created_at desc, r.id desc
+  select t.id, t.list_id, t.title, t.done, t.notes, t.created_at
+  from private.todos t
+  where t.list_id = ($1).id
+  order by t.created_at desc, t.id desc
   limit 3
 $$;
 
-revoke execute on function api.latest_replies from public;
-grant execute on function api.latest_replies to authenticated;
+grant execute on function public.lists, public.todos to authenticated;
 ```
 
-On the client it composes exactly like a table embed, which is the call from the top of the post:
+On the client it composes exactly like a table embed:
 
 ```ts
 const { data } = await supabase
-  .schema('api')
-  .rpc('post_comments', { post_id: 11 }, { get: true })
-  .select('id, body, created_at, latest_replies(body, created_at)')
+  .rpc('lists', {}, { get: true })
+  .select('id, todos(title, done)')
 ```
 
-The client still picks columns, and which relationships to pull in. What it can't do is ask for an unbounded one. PostgREST turns the request into a single statement, a lateral join from one function to the other. Both inline, so the whole request is one plan, and one plan is something we can test. Same helper as before, with the newest comment on the tabs-versus-spaces post carrying 20,000 replies (all of them "no."):
+The client still picks columns, and which relationships to pull in. What it can't do is ask for an unbounded one: each list brings at most three todos, however many it has. PostgREST turns the request into one statement, both functions inline, and the plan shows one short index scan on todos per list. Here's our power user's 10 lists through each door:
+
+| 10 lists with their todos                           |    Time | Todos read | Response |
+| --------------------------------------------------- | ------: | ---------: | -------: |
+| Functions: `lists` + `todos(*)`                     | 0.21 ms |         30 |   6.9 KB |
+| Tables: `lists` + `todos(*)`                        | 23.9 ms |     10,000 |   2.7 MB |
+| Tables: `lists` + `todos(*)`, `todos.limit=3`       | 0.53 ms |         30 |   8.4 KB |
+
+The last row is the fair comparison. PostgREST already lets a client cap an embed, and a client that does is as fast as the function. The difference is who decides. On tables the bound lives in every client, and the one that forgets it ships 2.7 MB, even with PostgREST's default `max_rows` stopping each list at 1,000 todos. Through the functions the bound lives in one place, and a test holds it there.
+
+## Fewer buffers, every request
+
+On a realistic mix (users weighted toward big lists, most reading page one, a few jumping deep), the standard setup touches 208 buffers per request and the functions 26. More to the point, 117 of those 208 come from outside Postgres's cache, against 3 through the functions: 39x fewer. With the same 8 clients that's 15,076 requests a second instead of 6,230, and at a steady 3,000 a second the p99.9 is 4.4 ms through the functions against 104 ms on tables. Our power user's wobble, gone.
+
+You don't have to switch everything at once, either. Put your hottest path behind one function, prove it, and leave the rest of your app as it is.
+
+## The last 0.1%
+
+> Give up some flexibility, accept a little ceremony, and you get the fastest application a relational database can serve. Let's prove it.
+
+Okay, I didn't quite prove that. Everything above keeps some flexibility: the function returns the whole row, and the client picks its columns afterwards. I value that flexibility, and future you, or your future team, will appreciate that you did too.
+
+But if you really need the last 0.1%, remove every bit of flexibility an index can't serve. The list screen only ever needs a title and a checkbox, so return exactly that, and nothing else:
 
 ```sql
-begin;
-select plan(5);
+create index todos_list_screen
+  on private.todos (list_id, created_at desc, id desc)
+  include (title, done, owner_id);
 
-set local role authenticated;
-select set_config('request.jwt.claims', '{"sub": "00000000-0000-0000-0000-000000000001"}', true);
-
--- the statement PostgREST runs for the embed, trimmed to its joins
-create temp table page as
-select tests.plan_nodes($$
-  select c.id, c.body, coalesce(r.body, '[]') as latest_replies
-  from api.post_comments(11) c
-  left join lateral (
-    select json_agg(r) as body
-    from api.latest_replies(c) r
-  ) r on true
-$$) as node;
-
-select ok(
-  not exists (select 1 from page where node->>'Node Type' = 'Function Scan'),
-  'both functions inline into one plan'
-);
-
-select ok(
-  not exists (select 1 from page where node->>'Node Type' in ('Seq Scan', 'Sort', 'Incremental Sort')),
-  'no sequential scans, no sorts'
-);
-
-select is(
-  (
-    select array_agg(distinct node->>'Index Name')
-    from page
-    where node->>'Relation Name' = 'replies'
-  ),
-  array['replies_by_comment'],
-  'replies come from replies_by_comment'
-);
-
-select cmp_ok(
-  (
-    select sum(
-      ((node->>'Actual Rows')::numeric + coalesce((node->>'Rows Removed by Filter')::numeric, 0))
-      * (node->>'Actual Loops')::numeric
-    )::int
-    from page
-    where node->>'Relation Name' = 'replies'
-  ),
-  '<=', 25 * 3,
-  'at most 25 x 3 replies read'
-);
-
--- the newest comment on post 11 has 20,000 replies
-select is(
-  (
-    select count(*)::int
-    from api.post_comments(11) c, api.latest_replies(c) r
-    where c.id = (select id from api.post_comments(11) limit 1)
-  ),
-  3,
-  'the comment with 20,000 replies returns 3'
-);
-
-select * from finish();
-rollback;
-```
-
-That's the green output from the top of the post. Drop the `limit 3` and tests 4 and 5 fail: 20,075 replies read, 20,000 returned. Drop the index and three fail, the row count reading 4,253,750. Here's the same page through each door, over REST with Supabase's defaults:
-
-| Page of 25 comments with replies | Postgres time | Replies returned | Response |
-| --- | --- | --- | --- |
-| `api`: `post_comments` + `latest_replies(body, created_at)` | 0.26 ms | 57 | 8.2 KB |
-| `public`: `comments` + `replies(body, created_at)` | 0.93 ms | 1,078 | 69 KB |
-| `public`: the same, with `replies.limit=3` | 0.19 ms | 57 | 8.0 KB |
-
-The last row is the fair comparison. PostgREST already lets a client cap an embed, and a client that does is as fast as the function (a touch faster: no post guard). The difference is who decides. On tables the bound lives in every client, and the one that forgets it gets whatever `max_rows` allows: 1,000 replies by default, almost all of them "no." Through `api` the bound is the one the product wants, it lives in one place, and a test holds it there.
-
-## What you get for your trouble
-
-That's more ceremony than `.from('comments')`. Here's what it pays for.
-
-### A smaller surface
-
-The standard setup answers whatever a client asks. These are all one line of supabase-js against our well-indexed `public.comments`, as the same member of blog 1:
-
-| Request | supabase-js | ms | Buffers | Rows scanned |
-| --- | --- | --- | --- | --- |
-| Newest 25 on a post (the one we planned) | `.eq('post_id', 11).order('created_at', { ascending: false }).limit(25)` | 0.03 | 8 | 25 |
-| A page with an exact count | `.select('*', { count: 'exact' })` | 16.7 | 1,370 | 50,050 |
-| Search comments across the blog | `.ilike('body', '%999%').limit(25)` | 1.7 | 72 | 3,317 |
-| Newest 25 across the blog | `.order('created_at', { ascending: false }).limit(25)` | 211 | 86,490 | 4,237,860 |
-
-The last one reads every comment in the database. RLS hides the other 999 blogs' rows, but it has to look at each of them to know that. One request, 676 MB of buffers, and anyone with an account can send it in a loop 😬
-
-Through the `api` schema, none of those exist. A client can call `post_comments` with a post and a cursor, embed `latest_replies`, and that's it:
-
-```sql
-select r.rolname as role, p.oid::regprocedure as callable
-from pg_proc p, pg_roles r
-where p.pronamespace = 'api'::regnamespace
-  and r.rolname in ('anon', 'authenticated')
-  and has_function_privilege(r.oid, p.oid, 'execute');
-
---      role      |                             callable
--- ---------------+-------------------------------------------------------------------
---  authenticated | api.latest_replies(api.comments)
---  authenticated | api.post_comments(bigint,timestamp with time zone,bigint,integer)
-```
-
-`anon` gets nothing at all. When the product needs comment search, it gets its own function and its own index, on purpose.
-
-### Schema and API versioned separately
-
-The tables can change without the API noticing. Say comments start storing markdown and get a spam score. Rename a column, add one, and update the function body in the same migration. Here it's in a transaction that compares the response before and after, then rolls back so you can keep following along:
-
-```sql
-begin;
-create temp table before as select * from api.post_comments(11);
-
-alter table private.comments rename column body to markdown;  -- the view's column stays "body"
-alter table private.comments add column spam_score real;      -- not exposed until the API says so
-
-create or replace function api.post_comments(
-  post_id          bigint,
-  after_created_at timestamptz default null,
-  after_id         bigint      default null,
-  page_size        int         default 25
-)
-returns setof api.comments
-language sql stable rows 100
+create function public.list_screen(list_id bigint, page_size int default 25)
+  returns table (id bigint, title text, done boolean)
+  language sql
+  stable
+  rows 25
 as $$
-  select c.id, c.markdown, c.created_at  -- was c.body
-  from private.comments c
-  where exists (select 1 from private.posts p where p.id = post_comments.post_id)
-    and c.post_id = post_comments.post_id
-    and (c.created_at, c.id) < (
-      case when post_comments.after_created_at is null then 'infinity'::timestamptz
-           else post_comments.after_created_at end,
-      case when post_comments.after_id is null then 9223372036854775807 else post_comments.after_id end)
-  order by c.created_at desc, c.id desc
-  limit case when post_comments.page_size is null then 25
-             else least(greatest(post_comments.page_size, 1), 100) end
+  select t.id, t.title, t.done
+  from private.todos t
+  where
+    exists (
+      select 1
+      from private.lists l
+      where l.id = list_screen.list_id
+    )
+    and t.list_id = list_screen.list_id
+  order by t.created_at desc, t.id desc
+  limit case
+    when list_screen.page_size is null then 25
+    else least(greatest(list_screen.page_size, 1), 50)
+  end
 $$;
 
-select (select json_agg(b) from before b)::text
-     = (select json_agg(a) from api.post_comments(11) a)::text as same_response;
+grant execute on function public.list_screen to authenticated;
+```
+
+No cursor, no choice of columns, no `notes`. The index carries every column the query touches, including `owner_id` for the RLS check, so Postgres answers straight from the index and never visits the table. On the client there's nothing left to choose:
+
+```ts
+const { data } = await supabase.rpc('list_screen', { list_id: 1 }, { get: true })
+```
+
+And the plan shows it:
+
+```sql
+begin;
+set local role authenticated;
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000001"}', true);
+
+explain (analyze, buffers, costs off, timing off, summary off)
+select * from list_screen(1);
+
 rollback;
 ```
 
-`same_response` comes back `true`: byte for byte the same JSON. The PostgREST docs recommend this kind of isolation with views. Functions take it one step further: they fix the shape of the query, not just the fields.
-
-### Predictable performance
-
-Next, a realistic mix. Members hit random posts, weighted toward big blogs. 80% read the first page, 15% pages 2 to 10, and 5% jump anywhere. Each request does what PostgREST does: begin, set the role and JWT claims, run the query, commit.
-
-At a fixed 3,000 requests a second, the median is about the same either way. Our guard costs a little on page one. The difference is in the tail:
-
-![p99.9: 10 ms through the API, 14 ms on tables, 41 ms with one unplanned client](/images/blog/2026-12-01-patterns-for-high-performance-supabase/latency-at-3000.png)
-
-*bench/run.sh and bench/neighbor.sh at 3,000 req/s · 8 clients, prepared statements · Postgres 16, 2 vCPU, shared_buffers 128 MB*
-
-The third set of bars is the standard setup again, plus one member sending "newest 25 across the blog" in a loop. Two requests a second from one client double everyone else's p99 and nearly triple their p99.9. Through the `api` schema, that client has no such request to send.
-
-### Choose how it degrades
-
-When something slow does get in, you get to pick who pays for it. Either the slow request fails fast, or everyone's tail grows a little while it runs. That choice is one setting per role. Supabase ships `anon` at 3s and `authenticated` at 8s ([docs](https://supabase.com/docs/guides/database/postgres/timeouts)), and PostgREST applies the role's setting to every request:
-
-```sql
-alter role anon set statement_timeout = '100ms';
-alter role authenticated set statement_timeout = '100ms';
-notify pgrst, 'reload config';
+```
+Subquery Scan on list_screen (actual rows=25 loops=1)
+  Buffers: shared hit=7
+  ->  Limit (actual rows=25 loops=1)
+        InitPlan 2
+          ->  Index Only Scan using lists_by_owner on lists l (actual rows=1 loops=1)
+                Index Cond: ((owner_id = (InitPlan 1).col1) AND (id = '1'::bigint))
+                Heap Fetches: 0
+        ->  Result (actual rows=25 loops=1)
+              One-Time Filter: (InitPlan 2).col1
+              ->  Index Only Scan using todos_list_screen on todos t (actual rows=25 loops=1)
+                    Index Cond: (list_id = '1'::bigint)
+                    Filter: (owner_id = (InitPlan 3).col1)
+                    Heap Fetches: 0
 ```
 
-Set it on the role, not with a `set` clause on the function: that clause stops the function inlining (the tests above catch exactly that).
+`Index Only Scan`, and `Heap Fetches: 0`: the table never comes into it.
 
-Here's the neighbor again, this time arriving at a fixed 2 requests a second, like someone mashing reload on the tabs-versus-spaces thread. Same standard mix at 3,000 req/s beside it, three runs each, medians:
+The first page drops from 12 buffers to 7, and the table is never touched. One surprise: with this index in place, `list_todos` gets the same index-only scan whenever a client asks for just `id, title, done`, because it inlines and the planner can see which columns are used. `list_screen` makes that the only thing a client can ask for. It's rigid and tightly coupled to one screen, and that's the trade. Now this is as fast as an application can be.
 
-| Timeout on the API role | p90 | p99 | p99.9 | The neighbor's requests |
-| --- | --- | --- | --- | --- |
-| No neighbor | 1.88 ms | 6.38 ms | 14.35 ms | none |
-| 8s (the default) | 3.54 ms | 12.41 ms | 26.90 ms | all served, \~430 ms each |
-| 100 ms | 2.26 ms | 7.42 ms | 15.72 ms | all canceled at 100 ms |
+<small>
 
-At 100 ms everyone else is nearly back to where they were without the neighbor, and the neighbor gets an error every time. At 8s the neighbor gets its answer, and everyone else pays for it in the tail. Neither is wrong. A public, anonymous endpoint probably wants the first. An internal report where one slow query is the whole point probably wants the second. (p99.9 moves around between runs, and one of the 100 ms runs hit 34 ms. p90 and p99 are steady.)
+Every number in this post was measured on a local Supabase stack (Postgres 17) with Micro's memory settings, on an Apple M5 Pro laptop. Request-level numbers are real PostgREST requests; the realistic mix ran in pgbench with prepared statements and 8 clients. On a laptop, reads from outside `shared_buffers` come from the operating system's cache. On a small instance they come from disk.
 
-This is where the patterns pay off a second time. A tight timeout is only safe if you know how slow your legitimate requests get. On tables you don't: some client somewhere sends a request you've never seen, and 100 ms breaks them. Through `api` every path is planned and tested, so you know the ceiling. Across the roughly 540,000 planned requests in the 100 ms runs, none was canceled. Set the timeout just above the slowest path you shipped, and the only thing it ever stops is the thing you didn't plan for.
-
-### Lower disk I/O and more headroom
-
-At full speed, same mix, same 8 clients:
-
-|  | Tables in `public` | `api` functions |
-| --- | --- | --- |
-| Max throughput | 9,477 req/s | 10,417 req/s |
-| Buffers touched per request | 17.5 | 13.7 |
-| Buffers read from outside `shared_buffers` per request | 5.78 | 0.54 |
-| p99 latency | 7.4 ms | 1.8 ms |
-| p99.9 latency | 22.5 ms | 3.7 ms |
-
-Throughput is only 10% higher, because a request this small spends most of its time on round trips, not in the executor. The I/O is the part that scales: 11x fewer pages pulled into Postgres's cache per request. At the same 3,000 req/s, that's about 140 MB/s of reads for the standard setup against 14 MB/s through the functions. On a small instance with burst-limited disk, that's the difference between steady and throttled.
-
-We were careful to make this fair. Both setups have the same rows, the same RLS, and the same index for the planned query. The standard setup isn't badly built. It just lets clients ask for things nobody built for.
-
-## Do I really have to copy/paste all that?
-
-Nope. Every number in this post comes from a handful of SQL files and pgbench scripts in the companion repo. Point them at a fresh Supabase database with `api` in the exposed schemas:
-
-```bash
-export DB="postgresql://postgres:postgres@127.0.0.1:54322/postgres"   # supabase start
-
-./follow_along.sh "$DB"                  # every SQL snippet in this post, in order
-
-psql "$DB" -f bench/depth.sql            # page 1 to 2,000, both ways
-psql "$DB" -f bench/surface.sql          # the unplanned requests
-
-bench/run.sh "$DB" 60 8                  # max throughput and I/O per request
-bench/run.sh "$DB" 60 8 3000             # the same at a fixed 3,000 req/s
-bench/neighbor.sh "$DB" 60               # plus one client sending an unplanned query
-bench/timeout.sh "$DB" 60 0              # neighbor at 2 req/s, default timeout
-bench/timeout.sh "$DB" 60 100ms          # the same with a 100 ms timeout
-```
-
-A pgbench request is one transaction that does what PostgREST does: set the role, set the JWT claims, run the query. Here's the cursor side:
-
-```sql
-\set blog random_zipfian(1, 1000, 1.07)
-\set pid :blog * 10 + random(1, 10)
-\set size 50000 / :blog + 50
-\set r random(1, 100)
-\set page (CASE WHEN :r <= 80 THEN 0 WHEN :r <= 95 THEN random(1, 9) ELSE random(0, (:size - 1) / 25) END)
-\set minute :size - :page * 25 + 1
-BEGIN;
-SET LOCAL role authenticated;
-SELECT set_config('request.jwt.claims',
-  '{"sub":"00000000-0000-0000-0000-' || lpad(:blog::text, 12, '0') || '"}', true);
-SELECT * FROM api.post_comments(:pid,
-  CASE WHEN :page = 0 THEN NULL ELSE timestamptz '2025-01-01 00:00+00' + :minute * interval '1 minute' END,
-  CASE WHEN :page = 0 THEN NULL ELSE 0 END);  -- created_at is unique per post, so id 0 is below the real one
-END;
-```
-
-Over REST against a Supabase project, page 1,601 of the tabs-versus-spaces thread is:
-
-```bash
-# standard: an offset
-curl -G "$SUPABASE_URL/rest/v1/comments" \
-  -d select=id,body,created_at -d post_id=eq.11 -d order=created_at.desc -d limit=25 -d offset=40000 \
-  -H "apikey: $ANON_KEY" -H "Authorization: Bearer $USER_JWT"
-
-# patterns: a cursor
-curl -G "$SUPABASE_URL/rest/v1/rpc/post_comments" \
-  -d post_id=11 -d after_created_at=2025-01-07T23:31:00Z -d after_id=10051 \
-  -H "Accept-Profile: api" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $USER_JWT"
-```
-
-Our numbers: Postgres 16 on 2 vCPU and 7 GB of RAM, `shared_buffers` at 128 MB, pgbench on the same machine with prepared statements, 8 clients. Absolute numbers will differ on your hardware. The shapes won't.
-
-## Should every project do this?
-
-Nope.
-
-If the API serves your own frontend, your tables are small, or you're still finding out what the product is, the standard setup is the better trade. Free filtering, sorting and embedding are a big part of why Supabase is fast to build on, and you'd be paying for flexibility you don't need yet.
-
-Reach for these patterns when:
-
-- The API is public, or used by clients you don't control.
-- Tenants are big and uneven, so "the average request" means nothing.
-- You need a latency budget you can actually promise.
-- The schema needs to keep moving without breaking clients.
-
-You also don't have to switch all at once. Put the hot path behind one function, prove it with a test, and leave everything else where it is. The two styles live happily in the same project.
-
-None of this is new. Keyset pagination, schema isolation and testing query plans are old Postgres ideas, the same ones those DBA teams have relied on for decades. What's new is how little it takes on Supabase: make the fast path the only path, and have the database check that it stays that way. Your comment section will thank you.
+</small>
